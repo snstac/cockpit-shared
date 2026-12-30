@@ -20,11 +20,19 @@ export async function callAndClose(
     path: string,
     iface: string,
     method: string,
-    args?: unknown[]
+    args?: unknown[],
+    signal?: AbortSignal
 ): Promise<unknown[]> {
+    const close = () => client.close();
+    if (signal?.aborted) {
+        close();
+        throw new Error('Cancelled');
+    }
+    signal?.addEventListener('abort', close);
     try {
-        return await client.call(path, iface, method, args);
+        return await client.call(path, iface, method, args, { timeout: 10000 });
     } finally {
-        client.close();
+        signal?.removeEventListener('abort', close);
+        if (!signal?.aborted) close();
     }
 }

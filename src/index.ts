@@ -8,9 +8,11 @@ export {
     defaultFormFromConf,
     mergeFormValues,
     parseEnvDefault,
+    previewEnvDefault,
     serializeEnvDefault,
     shellQuoteValue,
 } from './envDefaultFile';
+export { type EnvSnapshot, readEnvDefault, saveEnvDefault } from './envFileIO';
 export {
     type ActivityColumn,
     type GatewayActivityCardProps,

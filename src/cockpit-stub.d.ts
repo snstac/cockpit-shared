@@ -17,7 +17,9 @@ declare module 'cockpit' {
     }
 
     interface FileHandle {
-        replace(new_content: string | null): Promise<unknown>;
+        replace(new_content: string | null, expected_tag?: string): Promise<string>;
+        watch(callback: (data: string | null, tag: string | null, error: unknown) => void): { remove(): void };
+        close(): void;
     }
 
     interface DBusClient {
@@ -33,7 +35,10 @@ declare module 'cockpit' {
 
     function gettext(message: string): string;
     function gettext(context: string, message?: string): string;
-    function spawn(args: string[], options?: SpawnOptions): Promise<string>;
+    interface Spawn extends Promise<string> {
+        input(data: string): Spawn;
+    }
+    function spawn(args: string[], options?: SpawnOptions): Spawn;
     function file(path: string, options?: { superuser?: SuperuserMode }): FileHandle;
     function dbus(name: string | null, options?: { superuser?: SuperuserMode }): DBusClient;
 }

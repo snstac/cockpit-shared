@@ -11,6 +11,7 @@ import {
     CardTitle,
 } from '@patternfly/react-core/dist/esm/components/Card/index.js';
 import cockpit from 'cockpit';
+import { installTls } from './tls';
 import type { ToastMessage } from './serviceCard';
 
 const _ = cockpit.gettext;
@@ -20,6 +21,8 @@ type TlsUploadCardProps = {
     tlsDir: string;
     /** System user (group) that must be able to read the installed files. */
     keyUser: string;
+    /** Used only for verification of encrypted client keys, never persisted. */
+    keyPassword?: string;
     /** Prefix for data-testid / element ids / CSS class, e.g. "aiscot". */
     testIdPrefix: string;
     /** CSS class for the Card; defaults to `${testIdPrefix}-expandable-card`. */
@@ -33,6 +36,7 @@ type TlsUploadCardProps = {
 export function TlsUploadCard({
     tlsDir,
     keyUser,
+    keyPassword = '',
     testIdPrefix,
     className,
     intro,
@@ -44,43 +48,15 @@ export function TlsUploadCard({
 
     const onInstall = useCallback(
         async (ev: React.FormEvent<HTMLFormElement>) => {
-            async function ensureTlsDir(): Promise<void> {
-                await cockpit.spawn(['mkdir', '-p', tlsDir], { superuser: 'try', err: 'message' });
-                await cockpit.spawn(['chown', `root:${keyUser}`, tlsDir], {
-                    superuser: 'try',
-                    err: 'message',
-                });
-                await cockpit.spawn(['chmod', '0750', tlsDir], { superuser: 'try', err: 'message' });
-            }
-
-            async function writeTlsFile(relativeName: string, body: string, mode: string): Promise<void> {
-                const path = `${tlsDir}/${relativeName}`;
-                await cockpit.file(path, { superuser: 'try' }).replace(body);
-                await cockpit.spawn(['chown', `root:${keyUser}`, path], {
-                    superuser: 'try',
-                    err: 'message',
-                });
-                await cockpit.spawn(['chmod', mode, path], { superuser: 'try', err: 'message' });
-            }
-
-            function readFileAsText(file: File): Promise<string> {
-                return new Promise((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(String(reader.result ?? ''));
-                    reader.onerror = () => reject(reader.error);
-                    reader.readAsText(file);
-                });
-            }
-
             ev.preventDefault();
             const form = ev.currentTarget;
             const certInput = form.elements.namedItem('tls-cert') as HTMLInputElement;
             const keyInput = form.elements.namedItem('tls-key') as HTMLInputElement;
             const caInput = form.elements.namedItem('tls-ca') as HTMLInputElement;
 
-            const certFile = certInput?.files?.[0];
-            const keyFile = keyInput?.files?.[0];
-            const caFile = caInput?.files?.[0];
+            const certFile = certInput.files?.[0];
+            const keyFile = keyInput.files?.[0];
+            const caFile = caInput.files?.[0];
 
             if (!certFile && !keyFile && !caFile) {
                 onToast({ variant: 'warning', title: _('Choose at least one file to upload.') });
@@ -89,25 +65,7 @@ export function TlsUploadCard({
 
             setBusy(true);
             try {
-                await ensureTlsDir();
-
-                if (certFile) {
-                    const text = await readFileAsText(certFile);
-                    await writeTlsFile('client.crt', text, '0640');
-                }
-                if (keyFile) {
-                    const text = await readFileAsText(keyFile);
-                    await writeTlsFile('client.key', text, '0640');
-                }
-                if (caFile) {
-                    const text = await readFileAsText(caFile);
-                    await writeTlsFile('ca.crt', text, '0640');
-                }
-
-                const paths: { cert?: string; key?: string; ca?: string } = {};
-                if (certFile) paths.cert = `${tlsDir}/client.crt`;
-                if (keyFile) paths.key = `${tlsDir}/client.key`;
-                if (caFile) paths.ca = `${tlsDir}/ca.crt`;
+                const paths = await installTls({ cert: certFile, key: keyFile, ca: caFile }, tlsDir, keyUser, keyPassword);
                 onInstalledPaths(paths);
                 onToast({
                     variant: 'success',
@@ -124,7 +82,7 @@ export function TlsUploadCard({
                 setBusy(false);
             }
         },
-        [tlsDir, keyUser, onToast, onInstalledPaths]
+        [tlsDir, keyUser, keyPassword, onToast, onInstalledPaths]
     );
 
     return (
@@ -155,15 +113,15 @@ export function TlsUploadCard({
                             <label style={{ display: 'block', marginBottom: 4 }}>
                                 {_('Client certificate (.crt / .pem)')}
                             </label>
-                            <input name="tls-cert" type="file" accept=".crt,.pem,.cer,text/plain" />
+                            <input name="tls-cert" type="file" disabled={busy} accept=".crt,.pem,.cer,text/plain" />
                         </div>
                         <div style={{ marginBottom: '0.75rem' }}>
                             <label style={{ display: 'block', marginBottom: 4 }}>{_('Client key')}</label>
-                            <input name="tls-key" type="file" accept=".key,.pem,text/plain" />
+                            <input name="tls-key" type="file" disabled={busy} accept=".key,.pem,text/plain" />
                         </div>
                         <div style={{ marginBottom: '0.75rem' }}>
                             <label style={{ display: 'block', marginBottom: 4 }}>{_('CA bundle (optional)')}</label>
-                            <input name="tls-ca" type="file" accept=".crt,.pem,.cer,text/plain" />
+                            <input name="tls-ca" type="file" disabled={busy} accept=".crt,.pem,.cer,text/plain" />
                         </div>
                         <button
                             type="submit"

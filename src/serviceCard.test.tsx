@@ -19,13 +19,12 @@ const spawn = vi.mocked(cockpit.spawn);
 let close: ReturnType<typeof vi.fn>;
 let call: ReturnType<typeof vi.fn>;
 
-/** Every D-Bus Get answers from `props`; `fail` makes every call reject. */
+/** Every D-Bus GetAll answers from `props`; `fail` makes every call reject. */
 function serveProps(props: Props, { fail = false } = {}) {
     close = vi.fn();
-    call = vi.fn(async (_path: string, _iface: string, _method: string, args?: unknown[]) => {
+    call = vi.fn(async () => {
         if (fail) throw new Error('Access denied');
-        const name = String(args?.[1]);
-        return name in props ? [{ v: props[name] }] : [{}];
+        return [Object.fromEntries(Object.entries(props).map(([k, v]) => [k, { v }]))];
     });
     dbus.mockImplementation(() => ({ call, close } as unknown as ReturnType<typeof cockpit.dbus>));
 }
@@ -72,12 +71,12 @@ describe('ServiceManagementCard status', () => {
         expect(call).toHaveBeenCalledWith(
             '/org/freedesktop/systemd1/unit/aiscot_2eservice',
             'org.freedesktop.DBus.Properties',
-            'Get',
-            ['org.freedesktop.systemd1.Unit', 'ActiveState']
+            'GetAll',
+            ['org.freedesktop.systemd1.Unit'], { timeout: 10000 }
         );
         // ActiveState, SubState, LoadState, UnitFileState, Description, Documentation
-        expect(call).toHaveBeenCalledTimes(6);
-        expect(close).toHaveBeenCalledTimes(6);
+        expect(call).toHaveBeenCalledTimes(1);
+        expect(close).toHaveBeenCalledTimes(1);
     });
 
     it('shows an active unit in green with sub, load and enabled state', async () => {
@@ -109,7 +108,8 @@ describe('ServiceManagementCard status', () => {
         expect(screen.getByText('Unknown')).toBeTruthy();
         expect(dot(container)?.style.background).toBe('gray');
         expect(screen.getByText(/Load: —/)).toBeTruthy();
-        await waitFor(() => expect(screen.getByText(/Load:/).textContent).toBe('Load: '));
+        await waitFor(() => expect(close).toHaveBeenCalledOnce());
+        expect(button('Start').disabled).toBe(true);
         expect(screen.getByText('Unknown')).toBeTruthy();
         expect(dot(container)?.style.background).toBe('gray');
     });
@@ -144,14 +144,14 @@ describe('ServiceManagementCard status', () => {
         await act(async () => {
             await vi.advanceTimersByTimeAsync(0);
         });
-        expect(call).toHaveBeenCalledTimes(6);
+        expect(call).toHaveBeenCalledTimes(1);
         await act(async () => {
             await vi.advanceTimersByTimeAsync(4000);
         });
-        expect(call).toHaveBeenCalledTimes(10);
+        expect(call).toHaveBeenCalledTimes(2);
         unmount();
         await vi.advanceTimersByTimeAsync(8000);
-        expect(call).toHaveBeenCalledTimes(10);
+        expect(call).toHaveBeenCalledTimes(2);
     });
 
     it('recovers from an error on the next successful poll', async () => {
@@ -170,40 +170,34 @@ describe('ServiceManagementCard status', () => {
         expect(screen.getByText('Active')).toBeTruthy();
     });
 
-    it('ignores D-Bus answers that arrive after unmount', async () => {
-        let release: (() => void) | undefined;
+    it.each([true, false])('skips overlapping polls and closes pending work on unmount (reject: %s)', async fail => {
+        vi.useFakeTimers();
+        serveProps(RUNNING);
+        let release!: () => void;
         const gate = new Promise<void>(resolve => { release = resolve });
-        close = vi.fn();
-        call = vi.fn(async (_p: string, _i: string, _m: string, args?: unknown[]) => {
+        call.mockImplementationOnce(async () => {
             await gate;
-            if (String(args?.[1]) === 'ActiveState') throw new Error('late failure');
-            return [{ v: 'x' }];
+            if (fail) throw new Error('late failure');
+            return [{}];
         });
-        dbus.mockImplementation(() => ({ call, close } as unknown as ReturnType<typeof cockpit.dbus>));
-        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         const { unmount } = renderCard();
+        expect(button('Start').disabled).toBe(true);
+        await act(async () => { await vi.advanceTimersByTimeAsync(8000) });
+        expect(call).toHaveBeenCalledOnce();
+        expect(close).not.toHaveBeenCalled();
         unmount();
-        release?.();
-        await new Promise(resolve => setTimeout(resolve, 0));
-        expect(close).toHaveBeenCalledTimes(6);
-        expect(errorSpy).not.toHaveBeenCalled();
-        errorSpy.mockRestore();
+        expect(close).toHaveBeenCalledOnce();
+        await act(async () => { release() });
+        expect(close).toHaveBeenCalledOnce();
     });
 
-    it('ignores successful answers that arrive after unmount', async () => {
-        let release: (() => void) | undefined;
-        const gate = new Promise<void>(resolve => { release = resolve });
-        close = vi.fn();
-        call = vi.fn(async () => {
-            await gate;
-            return [{ v: 'x' }];
-        });
-        dbus.mockImplementation(() => ({ call, close } as unknown as ReturnType<typeof cockpit.dbus>));
-        const { unmount } = renderCard();
-        unmount();
-        release?.();
-        await new Promise(resolve => setTimeout(resolve, 0));
-        expect(close).toHaveBeenCalledTimes(6);
+    it('closes a malformed reply and disables controls', async () => {
+        serveProps(RUNNING);
+        call.mockResolvedValueOnce([]);
+        renderCard();
+        await screen.findByText(/Could not read service status/);
+        expect(close).toHaveBeenCalledOnce();
+        expect(button('Restart').disabled).toBe(true);
     });
 });
 
@@ -241,6 +235,7 @@ describe('ServiceManagementCard description and docs', () => {
     });
 
     it.each([
+        ['a non-web URL', ['javascript:alert(1)']],
         ['an empty array', []],
         ['an empty string', ''],
         ['a non-string', 7],
@@ -389,5 +384,51 @@ describe('ServiceManagementCard D-Bus object path', () => {
         await screen.findByText('Active');
         const paths = new Set(call.mock.calls.map(c => c[0]));
         expect([...paths]).toEqual([`/org/freedesktop/systemd1/unit/${label}`]);
+    });
+});
+
+describe('Save and restart', () => {
+    function setup() {
+        serveProps(RUNNING);
+        const onSave = vi.fn().mockResolvedValue(undefined);
+        const onToast = vi.fn();
+        render(<ServiceManagementCard serviceName="aiscot" onToast={onToast} onSave={onSave} />);
+        return { onSave, onToast };
+    }
+
+    it.each([
+        [new Error('write failed'), 'Save failed. The service was not restarted.'],
+        [{ problem: 'change-conflict' }, 'Configuration changed on disk. Reload before saving.'],
+    ])('does not restart after a failed save: %s', async (error, title) => {
+        const { onSave, onToast } = setup();
+        onSave.mockRejectedValue(error);
+        await screen.findByText('Active');
+        fireEvent.click(button('Save and restart'));
+        await waitFor(() => expect(onToast).toHaveBeenCalledWith({ variant: 'danger', title }));
+        expect(spawn).not.toHaveBeenCalled();
+        expect(button('Restart').disabled).toBe(false);
+    });
+
+    it('distinguishes a saved change from restart failure and lets users retry just restart', async () => {
+        const { onSave, onToast } = setup();
+        spawn.mockRejectedValueOnce(new Error('Job failed')).mockResolvedValueOnce('');
+        await screen.findByText('Active');
+        fireEvent.click(button('Save and restart'));
+        expect(button('Restart').disabled).toBe(true);
+        await waitFor(() => expect(onToast).toHaveBeenCalledWith({
+            variant: 'danger', title: 'Configuration saved, but restart failed: Job failed',
+        }));
+        fireEvent.click(button('Restart'));
+        await waitFor(() => expect(onToast).toHaveBeenLastCalledWith({ variant: 'success', title: 'Completed: Restart' }));
+        expect(onSave).toHaveBeenCalledOnce();
+        expect(onSave).toHaveBeenCalledBefore(spawn);
+    });
+
+    it('reports success only after both operations finish', async () => {
+        const { onToast } = setup();
+        spawn.mockResolvedValue('');
+        await screen.findByText('Active');
+        fireEvent.click(button('Save and restart'));
+        await waitFor(() => expect(onToast).toHaveBeenCalledWith({ variant: 'success', title: 'Completed: Save and restart' }));
     });
 });

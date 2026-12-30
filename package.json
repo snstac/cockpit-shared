@@ -19,6 +19,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "eslint": "eslint src/ test/",
+    "stylelint": "npm exec --yes --package=stylelint@16.26.1 --package=stylelint-config-recommended-scss@16.0.0 -- sh test/stylelint.sh",
     "eslint:fix": "eslint --fix src/ test/",
     "typecheck": "tsc --noEmit",
     "test:coverage": "vitest run --coverage"

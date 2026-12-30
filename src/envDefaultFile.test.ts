@@ -8,6 +8,7 @@ import {
     defaultFormFromConf,
     mergeFormValues,
     parseEnvDefault,
+    previewEnvDefault,
     serializeEnvDefault,
     shellQuoteValue,
 } from './envDefaultFile';
@@ -102,9 +103,9 @@ describe('parseEnvDefault value forms', () => {
         expect(values.CALLSIGN).toBe('say "hi" c:\\x');
     });
 
-    it('leaves a lone quote character alone', () => {
-        const { values } = parseEnvDefault('CALLSIGN="\n', KNOWN);
-        expect(values.CALLSIGN).toBe('"');
+    it.each(['CALLSIGN="\n', 'OTHER="start\nDEBUG=yes\n"', 'DEBUG="x"junk', 'DEBUG=x\\',
+        'not an assignment\\', 'OTHER=\0', 'DEBUG=a\rb'])('blocks ambiguous input: %j', text => {
+        expect(() => parseEnvDefault('# header\n' + text, KNOWN)).toThrow(/Line 2:/);
     });
 
     it('keeps an unquoted value as-is', () => {
@@ -116,9 +117,9 @@ describe('parseEnvDefault value forms', () => {
         const src = 'export   DEBUG=1\nexport OTHER=2\nCOT_URL=x\n';
         const { lines, values } = parseEnvDefault(src, KNOWN);
         expect(values.DEBUG).toBe('1');
-        expect(lines[0]).toEqual({ kind: 'known', key: 'DEBUG', exportVar: true });
+        expect(lines[0]).toMatchObject({ kind: 'known', key: 'DEBUG', exportVar: true });
         expect(lines[1]).toEqual({ kind: 'unknown', text: 'export OTHER=2' });
-        expect(lines[2]).toEqual({ kind: 'known', key: 'COT_URL', exportVar: false });
+        expect(lines[2]).toMatchObject({ kind: 'known', key: 'COT_URL', exportVar: false });
     });
 
     it('keeps invalid lines as raw text', () => {
@@ -141,10 +142,11 @@ describe('serializeEnvDefault details', () => {
         expect(out.split('\n')[0]).toBe('export DEBUG=1');
     });
 
-    it('writes an empty string for a known key missing from the form', () => {
+    it('does not confuse an omitted field with an explicit clear', () => {
         const { lines } = parseEnvDefault('DEBUG=1', KNOWN);
         const out = serializeEnvDefault(lines, {}, { DEBUG: CONF_PARAMS.DEBUG });
-        expect(out).toBe('DEBUG=""');
+        expect(out).toBe('DEBUG=1');
+        expect(serializeEnvDefault(lines, { DEBUG: '' }, { DEBUG: CONF_PARAMS.DEBUG })).toBe('DEBUG=""');
     });
 
     it('appends only required or non-default values', () => {
@@ -165,6 +167,7 @@ describe('serializeEnvDefault details', () => {
 
     it('treats a missing defaultValue as empty', () => {
         const def = { type: 'string', description: '' } as unknown as EnvVarDefinition;
+        expect(serializeEnvDefault([], {}, { A: def })).toBe('');
         expect(serializeEnvDefault([], { A: '' }, { A: def })).toBe('');
         expect(serializeEnvDefault([], { A: 'z' }, { A: def })).toBe('# Added by Cockpit\nA=z');
     });
@@ -172,7 +175,7 @@ describe('serializeEnvDefault details', () => {
     it('does not add a blank separator after an existing blank line', () => {
         const { lines } = parseEnvDefault('# head\n', KNOWN);
         const out = serializeEnvDefault(lines, { COT_URL: 'u' }, { COT_URL: CONF_PARAMS.COT_URL });
-        expect(out).toBe('# head\n\n# Added by Cockpit\nCOT_URL=u');
+        expect(out).toBe('# head\n\n# Added by Cockpit\nCOT_URL=u\n');
     });
 });
 
@@ -228,5 +231,59 @@ describe('quote round trip', () => {
     it('decodes systemd escapes inside double quotes in one pass', () => {
         const { values } = parseEnvDefault('CALLSIGN="\\$x \\`y\\` \\\\$z"', KNOWN);
         expect(values.CALLSIGN).toBe('$x `y` \\$z');
+    });
+});
+
+describe('lossless editing', () => {
+    it('updates only the effective assignment and preserves mixed line endings and formatting', () => {
+        const src = "# header\r\nDEBUG=old\nOTHER=untouched\r\n  export\tDEBUG = 'on'  ; note\r\nCOT_URL=\nCALLSIGN=\"\"";
+        const { lines, values } = parseEnvDefault(src, KNOWN);
+        expect(values).toEqual({ DEBUG: 'on', COT_URL: '', CALLSIGN: '' });
+        expect(serializeEnvDefault(lines, values, CONF_PARAMS)).toBe(src);
+        expect(serializeEnvDefault(lines, { DEBUG: 'off' }, CONF_PARAMS)).toBe(src.replace("'on'", "'off'"));
+        expect(serializeEnvDefault(lines, { DEBUG: "it's" }, CONF_PARAMS)).toBe(src.replace("'on'", '"it\'s"'));
+    });
+
+    it('preserves inline comments and distinguishes escaped whitespace and literal hashes', () => {
+        const src = 'DEBUG= # note\nCOT_URL=#tag\nCALLSIGN="a\\q"  # keep';
+        const { lines, values } = parseEnvDefault(src, KNOWN);
+        expect(values).toEqual({ DEBUG: '', COT_URL: '#tag', CALLSIGN: 'a\\q' });
+        expect(serializeEnvDefault(lines, { DEBUG: 'yes', CALLSIGN: 'ok' }, CONF_PARAMS))
+                .toBe('DEBUG= yes # note\nCOT_URL=#tag\nCALLSIGN="ok"  # keep');
+        expect(parseEnvDefault('DEBUG=one\\ two\\   # ok', KNOWN).values.DEBUG).toBe('one two ');
+        expect(parseEnvDefault('DEBUG=a b ; note', KNOWN).values.DEBUG).toBe('a b');
+    });
+
+    it('keeps blank CRLF separators and required defaults, including when omitted from a partial form', () => {
+        const { lines } = parseEnvDefault('# hi\r\n\r\n', KNOWN);
+        expect(serializeEnvDefault(lines, {}, CONF_PARAMS))
+                .toBe('# hi\r\n\r\n# Added by Cockpit\r\nCOT_URL=udp+wo://239.2.3.1:6969\r\n');
+    });
+
+    it.each(['\r', '\n', '\0'])('rejects unsafe values and headers containing %j', delimiter => {
+        const { lines } = parseEnvDefault("DEBUG='x'", KNOWN);
+        expect(() => serializeEnvDefault(lines, { DEBUG: delimiter }, CONF_PARAMS)).toThrow(/Line breaks/);
+        expect(() => serializeEnvDefault([], { DEBUG: delimiter }, CONF_PARAMS)).toThrow(/Line breaks/);
+        expect(() => serializeEnvDefault([], {}, CONF_PARAMS, delimiter)).toThrow(/Line breaks/);
+    });
+
+    it('validates new keys and accepts legacy line objects', () => {
+        expect(() => serializeEnvDefault([], {}, { 'BAD KEY': CONF_PARAMS.COT_URL })).toThrow(/Invalid/);
+        expect(serializeEnvDefault([
+            { kind: 'known', key: 'DEBUG', exportVar: true },
+            { kind: 'known', key: 'COT_URL', exportVar: false },
+        ], { DEBUG: '1', COT_URL: 'x' }, CONF_PARAMS)).toBe('export DEBUG=1\nCOT_URL=x');
+    });
+
+    it('redacts secrets in duplicates, comments, unknown variables and additions without changing saved values', () => {
+        const params = { PIN: { ...CONF_PARAMS.DEBUG, secret: true }, PASSWORD: CONF_PARAMS.DEBUG };
+        const src = 'PASSWORD=first\r\nexport PASSWORD = "second"\n# PASSCODE=third\nDEBUG=ok # client_secret=fourth\nX=ok';
+        const { lines } = parseEnvDefault(src, new Set(Object.keys(params)));
+        const form = { PASSWORD: 'fifth', PIN: 'sixth' };
+        const preview = previewEnvDefault(lines, form, params);
+        expect(preview.match(/\[redacted\]/g)).toHaveLength(5);
+        expect(preview).not.toMatch(/first|second|third|fourth|fifth|sixth/);
+        expect(preview).toContain('X=ok');
+        expect(serializeEnvDefault(lines, form, params)).toContain('PASSWORD = "fifth"');
     });
 });

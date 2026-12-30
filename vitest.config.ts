@@ -14,7 +14,7 @@ export default defineConfig({
         // Component tests opt into jsdom with a `// @vitest-environment jsdom`
         // docblock; everything else runs in plain node.
         environment: 'node',
-        include: ['src/**/*.test.{ts,tsx}'],
+        include: ['src/**/*.test.{ts,tsx}', 'test/**/*.test.js'],
         // PatternFly's ESM build imports its .css files; let Vite process
         // (and stub) them instead of handing them to Node.
         server: {
@@ -32,10 +32,10 @@ export default defineConfig({
                 'test/**',
             ],
             thresholds: {
-                statements: 90,
-                branches: 90,
-                functions: 90,
-                lines: 90,
+                statements: 100,
+                branches: 100,
+                functions: 100,
+                lines: 100,
             },
         },
     },

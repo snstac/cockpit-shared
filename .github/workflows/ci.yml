@@ -26,7 +26,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run eslint
+      - run: npm run eslint -- --max-warnings 0
+      - run: npm run stylelint -- --max-warnings 0
       - run: npm run typecheck
-      # vitest with v8 coverage; fails if any metric drops below 90%
+      # Offline Vitest, including the host installer and all four V8 metrics.
       - run: npm run test:coverage
+        env:
+          npm_config_offline: 'true'
