@@ -14,7 +14,7 @@ import { TlsUploadCard } from './tlsCard';
 const spawn = vi.mocked(cockpit.spawn);
 const file = vi.mocked(cockpit.file);
 
-let replace: ReturnType<typeof vi.fn>;
+const input = vi.fn();
 
 const TLS_DIR = '/etc/aiscot/tls';
 
@@ -52,30 +52,18 @@ function choose(container: HTMLElement, name: 'tls-cert' | 'tls-key' | 'tls-ca',
     });
 }
 
-const SPAWN_OPTS = { superuser: 'try', err: 'message' };
-
-function dirSetupCalls() {
-    return [
-        [['mkdir', '-p', TLS_DIR], SPAWN_OPTS],
-        [['chown', 'root:aiscot', TLS_DIR], SPAWN_OPTS],
-        [['chmod', '0750', TLS_DIR], SPAWN_OPTS],
-    ];
+function pem(label: string, data = 'AQID') {
+    return '-----BEGIN ' + label + '-----\n' + data + '\n-----END ' + label + '-----\n';
 }
 
-function fileCalls(name: string) {
-    const path = `${TLS_DIR}/${name}`;
-    return [
-        [['chown', 'root:aiscot', path], SPAWN_OPTS],
-        [['chmod', '0640', path], SPAWN_OPTS],
-    ];
-}
+const cert = pem('CERTIFICATE');
+const key = pem('PRIVATE KEY');
 
 beforeEach(() => {
     spawn.mockReset();
-    spawn.mockResolvedValue('');
+    input.mockReset().mockResolvedValue('');
+    spawn.mockReturnValue(Object.assign(Promise.resolve(''), { input }));
     file.mockReset();
-    replace = vi.fn().mockResolvedValue(undefined);
-    file.mockImplementation(() => ({ replace } as unknown as ReturnType<typeof cockpit.file>));
 });
 
 afterEach(() => {
@@ -142,115 +130,109 @@ describe('TlsUploadCard install', () => {
     ] as const)('installs only %s as %s', async (input, name, key) => {
         const { container, onToast, onInstalledPaths } = renderCard();
         expand();
-        choose(container, input, `PEM-${key}`);
+        choose(container, input, key === 'key' ? pem('RSA PRIVATE KEY') : cert);
         fireEvent.submit(form(container));
         await waitFor(() => expect(onInstalledPaths).toHaveBeenCalledOnce());
         expect(onInstalledPaths).toHaveBeenCalledWith({ [key]: `${TLS_DIR}/${name}` });
-        expect(file).toHaveBeenCalledWith(`${TLS_DIR}/${name}`, { superuser: 'try' });
-        expect(replace).toHaveBeenCalledWith(`PEM-${key}`);
-        expect(spawn.mock.calls).toEqual([...dirSetupCalls(), ...fileCalls(name)]);
+        expect(file).not.toHaveBeenCalled();
+        expect(spawn).toHaveBeenCalledOnce();
         expect(onToast).toHaveBeenCalledWith({ variant: 'success', title: `TLS files installed under ${TLS_DIR}.` });
     });
 
-    it('installs all three files in order and resets the form', async () => {
-        const resetSpy = vi.spyOn(HTMLFormElement.prototype, 'reset');
-        const { container, onInstalledPaths } = renderCard();
+    it('passes the whole selection and password through stdin once and resets on success', async () => {
+        const reset = vi.spyOn(HTMLFormElement.prototype, 'reset');
+        const { container, onInstalledPaths } = renderCard({ keyPassword: 'test-password' });
         expand();
-        choose(container, 'tls-cert', 'CERT');
-        choose(container, 'tls-key', 'KEY');
-        choose(container, 'tls-ca', 'CA');
+        const encrypted = pem('ENCRYPTED PRIVATE KEY');
+        choose(container, 'tls-cert', cert.replace(/\n/g, '\r\n'));
+        choose(container, 'tls-key', encrypted);
+        choose(container, 'tls-ca', cert + cert);
         fireEvent.submit(form(container));
         await waitFor(() => expect(onInstalledPaths).toHaveBeenCalledOnce());
         expect(onInstalledPaths).toHaveBeenCalledWith({
-            cert: `${TLS_DIR}/client.crt`,
-            key: `${TLS_DIR}/client.key`,
-            ca: `${TLS_DIR}/ca.crt`,
+            cert: TLS_DIR + '/client.crt', key: TLS_DIR + '/client.key', ca: TLS_DIR + '/ca.crt',
         });
-        expect(replace.mock.calls).toEqual([['CERT'], ['KEY'], ['CA']]);
-        expect(spawn.mock.calls).toEqual([
-            ...dirSetupCalls(),
-            ...fileCalls('client.crt'),
-            ...fileCalls('client.key'),
-            ...fileCalls('ca.crt'),
-        ]);
-        expect(resetSpy).toHaveBeenCalledOnce();
-        resetSpy.mockRestore();
+        expect(spawn).toHaveBeenCalledExactlyOnceWith(
+            ['/usr/bin/python3', '-I', '-c', expect.stringContaining('load_cert_chain'), TLS_DIR, 'aiscot'],
+            { superuser: 'require', err: 'message' }
+        );
+        expect(JSON.stringify(spawn.mock.calls)).not.toMatch(/test-password|AQID/);
+        expect(JSON.parse(input.mock.calls[0][0])).toEqual({
+            cert, key: encrypted, ca: cert + cert, password: 'test-password',
+        });
+        expect(reset).toHaveBeenCalledOnce();
+        reset.mockRestore();
     });
 
-    it('shows a busy, disabled button while installing', async () => {
-        let release: ((v: string) => void) | undefined;
-        spawn.mockImplementationOnce(() => new Promise<string>(resolve => { release = resolve }));
-        const { container, onToast } = renderCard();
+    it('keeps controls busy until the installer finishes and omits unrelated secrets', async () => {
+        let release!: () => void;
+        input.mockReturnValueOnce(new Promise<void>(resolve => { release = resolve }));
+        const { container, onToast } = renderCard({ keyPassword: 'unused' });
         expand();
-        choose(container, 'tls-cert', 'CERT');
-        expect((screen.getByRole('button', { name: 'Install TLS files' }) as HTMLButtonElement).disabled).toBe(false);
+        choose(container, 'tls-ca', cert);
         fireEvent.submit(form(container));
-        const busy = await screen.findByRole('button', { name: 'Installing…' }) as HTMLButtonElement;
-        expect(busy.disabled).toBe(true);
-        await act(async () => {
-            release?.('');
-        });
-        await waitFor(() => expect(onToast).toHaveBeenCalledOnce());
-        const idle = screen.getByRole('button', { name: 'Install TLS files' }) as HTMLButtonElement;
-        expect(idle.disabled).toBe(false);
+        await waitFor(() => expect(input).toHaveBeenCalledOnce());
+        expect(JSON.parse(input.mock.calls[0][0])).toEqual({ ca: cert });
+        expect((screen.getByRole('button', { name: 'Installing…' }) as HTMLButtonElement).disabled).toBe(true);
+        expect(onToast).not.toHaveBeenCalled();
+        await act(async () => { release() });
+        expect(onToast).toHaveBeenCalledOnce();
+        expect((screen.getByRole('button', { name: 'Install TLS files' }) as HTMLButtonElement).disabled).toBe(false);
     });
 
-    it('toasts a failure and does not report paths', async () => {
-        spawn.mockReset();
-        spawn.mockResolvedValueOnce('').mockRejectedValueOnce(new Error('chown: invalid group'));
+    it.each([new Error('mismatch'), 'disk full'])('does not report paths on installer failure: %s', async error => {
+        input.mockRejectedValueOnce(error);
         const { container, onToast, onInstalledPaths } = renderCard();
         expand();
-        choose(container, 'tls-key', 'KEY');
+        choose(container, 'tls-key', key);
         fireEvent.submit(form(container));
-        await waitFor(() => expect(onToast).toHaveBeenCalledOnce());
-        expect(onToast).toHaveBeenCalledWith({ variant: 'danger', title: 'TLS install failed: chown: invalid group' });
+        await waitFor(() => expect(onToast).toHaveBeenCalledWith({
+            variant: 'danger', title: 'TLS install failed: ' + (error instanceof Error ? error.message : error),
+        }));
         expect(onInstalledPaths).not.toHaveBeenCalled();
         expect((screen.getByRole('button', { name: 'Install TLS files' }) as HTMLButtonElement).disabled).toBe(false);
     });
 
-    it('toasts a non-Error failure as a string', async () => {
-        replace.mockRejectedValue('disk full');
-        const { container, onToast } = renderCard();
+    it.each([
+        ['empty', 'tls-ca', ''],
+        ['oversized', 'tls-ca', 'x'.repeat(1024 * 1024 + 1)],
+        ['non-ASCII', 'tls-key', key + 'é'],
+        ['UTF-8 BOM', 'tls-key', '\uFEFF' + key],
+        ['binary', 'tls-key', key + '\0'],
+        ['whitespace', 'tls-ca', '   \n'],
+        ['trailing junk', 'tls-ca', cert + 'oops'],
+        ['wrong role', 'tls-key', cert],
+        ['mixed bundle', 'tls-ca', cert + key],
+        ['multiple keys', 'tls-key', key + key],
+        ['mismatched footer', 'tls-key', key.replace('END PRIVATE', 'END PUBLIC')],
+        ['invalid base64', 'tls-ca', pem('CERTIFICATE', '!!!!')],
+        ['truncated base64', 'tls-ca', pem('CERTIFICATE', 'AAA')],
+        ['non-canonical padding', 'tls-ca', pem('CERTIFICATE', 'AB==')],
+    ] as const)('rejects %s before privilege elevation, even with a valid first file', async (_reason, name, body) => {
+        const { container, onToast, onInstalledPaths } = renderCard();
         expand();
-        choose(container, 'tls-ca', 'CA');
+        choose(container, 'tls-cert', cert);
+        choose(container, name, body);
         fireEvent.submit(form(container));
-        await waitFor(() => expect(onToast).toHaveBeenCalledWith({ variant: 'danger', title: 'TLS install failed: disk full' }));
+        await waitFor(() => expect(onToast).toHaveBeenCalledWith(expect.objectContaining({ variant: 'danger' })));
+        expect(spawn).not.toHaveBeenCalled();
+        expect(file).not.toHaveBeenCalled();
+        expect(onInstalledPaths).not.toHaveBeenCalled();
     });
 
-    it('toasts a file read failure', async () => {
+    it('does not elevate after a file read failure', async () => {
         class FailingReader {
-            result: string | null = null;
-            error = new Error('read failed');
-            onload: (() => void) | null = null;
-            onerror: (() => void) | null = null;
-            readAsText() {
-                setTimeout(() => this.onerror?.(), 0);
-            }
+            onerror!: () => void;
+            readAsText() { this.onerror() }
         }
         vi.stubGlobal('FileReader', FailingReader);
         const { container, onToast } = renderCard();
         expand();
-        choose(container, 'tls-cert', 'CERT');
+        choose(container, 'tls-cert', cert);
         fireEvent.submit(form(container));
-        await waitFor(() => expect(onToast).toHaveBeenCalledWith({ variant: 'danger', title: 'TLS install failed: read failed' }));
-    });
-
-    it('writes an empty body when the reader yields no result', async () => {
-        class EmptyReader {
-            result: string | null = null;
-            error = null;
-            onload: (() => void) | null = null;
-            onerror: (() => void) | null = null;
-            readAsText() {
-                setTimeout(() => this.onload?.(), 0);
-            }
-        }
-        vi.stubGlobal('FileReader', EmptyReader);
-        const { container, onInstalledPaths } = renderCard();
-        expand();
-        choose(container, 'tls-cert', 'CERT');
-        fireEvent.submit(form(container));
-        await waitFor(() => expect(onInstalledPaths).toHaveBeenCalledOnce());
-        expect(replace).toHaveBeenCalledWith('');
+        await waitFor(() => expect(onToast).toHaveBeenCalledWith({
+            variant: 'danger', title: 'TLS install failed: Cannot read file.',
+        }));
+        expect(spawn).not.toHaveBeenCalled();
     });
 });

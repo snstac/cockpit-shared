@@ -11,6 +11,8 @@ export type EnvVarDefinition = {
     options?: string[];
     range?: [number, number];
     requiresQuoting?: boolean;
+    /** Always mask this assignment in previewEnvDefault. */
+    secret?: boolean;
     required?: boolean;
 };
 

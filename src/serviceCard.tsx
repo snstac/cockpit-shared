@@ -34,24 +34,11 @@ function unitPath(serviceName: string): string {
     return '/org/freedesktop/systemd1/unit/' + busLabelEscape(`${serviceName}.service`);
 }
 
-async function getUnitProperty(
-    serviceName: string,
-    iface: string,
-    prop: string
-): Promise<unknown> {
-    const client = cockpit.dbus('org.freedesktop.systemd1', { superuser: 'try' });
-    // cockpit.dbus() creates a channel and installs system-bus match rules. The
-    // service card polls four properties every four seconds; leaving those
-    // short-lived clients open exhausts D-Bus's 2,048-rule limit in minutes and
-    // grows cockpit-bridge without bound.
-    const result = await callAndClose(
-        client,
-        unitPath(serviceName),
-        'org.freedesktop.DBus.Properties',
-        'Get',
-        [iface, prop]
-    );
-    return (result[0] as { v?: unknown } | undefined)?.v;
+type UnitProperties = Record<string, { v: unknown }>;
+
+function stringProperty(properties: UnitProperties, key: string) {
+    const value = properties[key]?.v;
+    return typeof value === 'string' ? value : '';
 }
 
 /**
@@ -78,52 +65,80 @@ export type ToastMessage = { variant: 'success' | 'danger' | 'warning'; title: s
 type ServiceManagementCardProps = {
     serviceName: string;
     onToast: (t: ToastMessage) => void;
+    /** Optional, separate Save and restart action. Reject to prevent restart. */
+    onSave?: () => Promise<unknown>;
 };
 
-export function ServiceManagementCard({ serviceName, onToast }: ServiceManagementCardProps) {
-    const [activeState, setActiveState] = useState<string | null>(null);
-    const [subState, setSubState] = useState<string | null>(null);
-    const [loadState, setLoadState] = useState<string | null>(null);
-    const [unitFileState, setUnitFileState] = useState<string | null>(null);
-    const [error, setError] = useState<string | null>(null);
+export function ServiceManagementCard({ serviceName, onToast, onSave }: ServiceManagementCardProps) {
+    const [properties, setProperties] = useState<UnitProperties>({});
+    const [error, setError] = useState(false);
+    const [busy, setBusy] = useState(false);
 
     useEffect(() => {
-        let cancelled = false;
+        const controller = new AbortController();
+        const { signal } = controller;
+        let pending = false;
         async function fetchAll() {
+            if (pending) return;
+            pending = true;
             try {
-                const [active, sub, load, uf] = await Promise.all([
-                    getUnitProperty(serviceName, 'org.freedesktop.systemd1.Unit', 'ActiveState'),
-                    getUnitProperty(serviceName, 'org.freedesktop.systemd1.Unit', 'SubState'),
-                    getUnitProperty(serviceName, 'org.freedesktop.systemd1.Unit', 'LoadState'),
-                    getUnitProperty(serviceName, 'org.freedesktop.systemd1.Unit', 'UnitFileState'),
-                ]);
-                if (!cancelled) {
-                    setActiveState(String(active ?? 'unknown'));
-                    setSubState(String(sub ?? ''));
-                    setLoadState(String(load ?? ''));
-                    setUnitFileState(String(uf ?? ''));
-                    setError(null);
+                const [reply] = await callAndClose(
+                    cockpit.dbus('org.freedesktop.systemd1', { superuser: 'try' }),
+                    unitPath(serviceName), 'org.freedesktop.DBus.Properties',
+                    'GetAll', ['org.freedesktop.systemd1.Unit'], signal
+                );
+                if (!signal.aborted) {
+                    if (!reply || typeof reply !== 'object') throw new Error('Invalid systemd reply');
+                    setProperties(reply as UnitProperties);
+                    setError(false);
                 }
             } catch {
-                if (!cancelled) {
-                    setError(
-                        _(
-                            'Could not read service status from systemd (permission denied or no D-Bus). Service controls are disabled.'
-                        )
-                    );
-                    setActiveState(null);
+                if (!signal.aborted) {
+                    setProperties({});
+                    setError(true);
                 }
+            } finally {
+                pending = false;
             }
         }
+        setProperties({});
+        setError(false);
         fetchAll();
         const interval = setInterval(fetchAll, 4000);
         return () => {
-            cancelled = true;
             clearInterval(interval);
+            controller.abort();
         };
     }, [serviceName]);
 
-    async function runCtl(action: string, label: string) {
+    const activeState = stringProperty(properties, 'ActiveState');
+    const subState = stringProperty(properties, 'SubState');
+    const loadState = stringProperty(properties, 'LoadState');
+    const unitFileState = stringProperty(properties, 'UnitFileState');
+    const description = stringProperty(properties, 'Description');
+    const docs = properties.Documentation?.v;
+    const doc = Array.isArray(docs) ? docs[0] : docs;
+    const url = typeof doc === 'string' && /^https?:\/\//i.test(doc)
+        ? doc
+        : 'https://www.google.com/search?q=' + encodeURIComponent(serviceName + ' documentation');
+
+    async function runCtl(action: string, label: string, save?: () => Promise<unknown>) {
+        setBusy(true);
+        if (save) {
+            try {
+                await save();
+            } catch (e) {
+                const conflict = (e as { problem?: string } | null)?.problem === 'change-conflict';
+                onToast({
+                    variant: 'danger',
+                    title: conflict
+                        ? _('Configuration changed on disk. Reload before saving.')
+                        : _('Save failed. The service was not restarted.'),
+                });
+                setBusy(false);
+                return;
+            }
+        }
         try {
             await cockpit.spawn(
                 ['systemctl', action, `${serviceName}.service`],
@@ -139,8 +154,11 @@ export function ServiceManagementCard({ serviceName, onToast }: ServiceManagemen
             }
             onToast({
                 variant: 'danger',
-                title: _('Failed: {0}').replace('{0}', label) + (detail ? `: ${detail}` : ''),
+                title: (save ? _('Configuration saved, but restart failed') : _('Failed: {0}').replace('{0}', label)) +
+                    (detail ? `: ${detail}` : ''),
             });
+        } finally {
+            setBusy(false);
         }
     }
 
@@ -153,15 +171,15 @@ export function ServiceManagementCard({ serviceName, onToast }: ServiceManagemen
     }
 
     const unitNotFound = loadState === 'not-found';
-    const controlsDisabled = !!error || unitNotFound;
+    const controlsDisabled = busy || loadState !== 'loaded' || !['active', 'failed', 'inactive'].includes(activeState);
 
     return (
         <Card data-testid={`${serviceName}-service-card`}>
             <CardTitle>
-                <ServiceDescription serviceName={serviceName} />
+                <span>{description || _('No description available for this service.')}</span>
             </CardTitle>
             <CardBody>
-                {error && <Alert variant="danger" title={error} />}
+                {error && <Alert variant="danger" title={_('Could not read service status from systemd (permission denied or no D-Bus). Service controls are disabled.')} />}
 
                 {unitNotFound && !error && (
                     <Alert
@@ -187,13 +205,13 @@ export function ServiceManagementCard({ serviceName, onToast }: ServiceManagemen
                                 verticalAlign: 'middle',
                             }}
                         />
-                        <strong>{capitalize(activeState ?? _('unknown'))}</strong>
+                        <strong>{capitalize(activeState || _('unknown'))}</strong>
                         {subState ? ` (${capitalize(subState)})` : ''}
                         <span style={{ marginLeft: '1rem', color: '#666' }}>
-                            {_('Load')}: {loadState ?? '—'}
+                            {_('Load')}: {loadState || '—'}
                         </span>
                         <span style={{ marginLeft: '1rem', color: '#666' }}>
-                            {_('Enabled')}: {unitFileState ?? '—'}
+                            {_('Enabled')}: {unitFileState || '—'}
                         </span>
                     </CardTitle>
                 )}
@@ -224,6 +242,16 @@ export function ServiceManagementCard({ serviceName, onToast }: ServiceManagemen
                         >
                             {_('Restart')}
                         </button>
+                        {onSave && (
+                            <button
+                                type="button"
+                                className="pf-c-button pf-m-secondary"
+                                disabled={controlsDisabled}
+                                onClick={() => runCtl('restart', _('Save and restart'), onSave)}
+                            >
+                                {_('Save and restart')}
+                            </button>
+                        )}
                         <button
                             type="button"
                             className="pf-c-button pf-m-secondary"
@@ -244,67 +272,11 @@ export function ServiceManagementCard({ serviceName, onToast }: ServiceManagemen
                 </CardTitle>
 
                 <CardTitle style={{ marginTop: '1rem' }}>
-                    <ServiceDocsLink serviceName={serviceName} />
+                    <a href={url} target="_blank" rel="noopener noreferrer">
+                        {_('Online Documentation')}
+                    </a>
                 </CardTitle>
             </CardBody>
         </Card>
-    );
-}
-
-function ServiceDescription({ serviceName }: { serviceName: string }) {
-    const [description, setDescription] = useState<string | null>(null);
-
-    useEffect(() => {
-        let cancelled = false;
-        (async () => {
-            try {
-                const v = await getUnitProperty(
-                    serviceName,
-                    'org.freedesktop.systemd1.Unit',
-                    'Description'
-                );
-                if (!cancelled) setDescription(typeof v === 'string' ? v : null);
-            } catch {
-                if (!cancelled) setDescription(null);
-            }
-        })();
-        return () => {
-            cancelled = true;
-        };
-    }, [serviceName]);
-
-    return <span>{description || _('No description available for this service.')}</span>;
-}
-
-function ServiceDocsLink({ serviceName }: { serviceName: string }) {
-    const [docsUrl, setDocsUrl] = useState<string | null>(null);
-
-    useEffect(() => {
-        let cancelled = false;
-        (async () => {
-            try {
-                let doc = await getUnitProperty(
-                    serviceName,
-                    'org.freedesktop.systemd1.Unit',
-                    'Documentation'
-                );
-                if (Array.isArray(doc) && doc.length) doc = doc[0];
-                if (!cancelled) setDocsUrl(typeof doc === 'string' && doc ? doc : null);
-            } catch {
-                if (!cancelled) setDocsUrl(null);
-            }
-        })();
-        return () => {
-            cancelled = true;
-        };
-    }, [serviceName]);
-
-    const url =
-        docsUrl ||
-        `https://www.google.com/search?q=${encodeURIComponent(serviceName + ' documentation')}`;
-    return (
-        <a href={url} target="_blank" rel="noopener noreferrer">
-            {_('Online Documentation')}
-        </a>
     );
 }
